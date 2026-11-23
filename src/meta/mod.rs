@@ -99,7 +99,7 @@ pub async fn instagram_media(http: &reqwest::Client, post_url: &str, timeout: Du
     instagram::media(http, &instagram_id(post_url)?, timeout).await
 }
 
-/// Why Instagram hides a post nothing could read, if it says.
+/// Why Instagram hides a post from logged-out visitors, if it does.
 pub async fn instagram_gate(http: &reqwest::Client, post_url: &str, timeout: Duration) -> Option<Found> {
     instagram::gate(http, &instagram_id(post_url)?, timeout).await
 }

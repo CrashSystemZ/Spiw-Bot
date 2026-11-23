@@ -329,15 +329,15 @@ impl App {
     }
 
     /// Instagram's own post page first: it is as quick as cobalt and also has lone photos and
-    /// photos set to music, which cobalt gets wrong. Cobalt is the fallback, and a post neither
-    /// can read is checked for why Instagram hides it.
+    /// photos set to music, which cobalt gets wrong. A post the page does not show is checked
+    /// for a gate, which takes a moment where cobalt would spend seconds failing; cobalt is last.
     async fn instagram(&self, post: &Post) -> Result<Vec<Resolved>> {
         let timeout = self.cfg.resolve_timeout;
         let found = match meta::instagram_media(&self.http, &post.url, timeout).await {
             Some(found) => found,
-            None => match self.cobalt.resolve(&post.url).await {
-                Err(Error::Unavailable(why)) => meta::instagram_gate(&self.http, &post.url, timeout).await.ok_or(Error::Unavailable(why))?,
-                resolved => return resolved,
+            None => match meta::instagram_gate(&self.http, &post.url, timeout).await {
+                Some(found) => found,
+                None => return self.cobalt.resolve(&post.url).await,
             },
         };
         match found {

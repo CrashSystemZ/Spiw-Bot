@@ -26,7 +26,7 @@ pub(super) async fn media(http: &reqwest::Client, id: &str, timeout: Duration) -
     parse(&page, id)
 }
 
-/// Why a post nobody could read is hidden, if Instagram says.
+/// Why a post is hidden from logged-out visitors, if it is.
 pub(super) async fn gate(http: &reqwest::Client, id: &str, timeout: Duration) -> Option<Found> {
     let (status, body) = get(http, &format!("https://www.instagram.com/api/v1/oembed/?url=https://www.instagram.com/p/{id}/"), timeout).await?;
     hidden(status, &body)
@@ -34,13 +34,11 @@ pub(super) async fn gate(http: &reqwest::Client, id: &str, timeout: Duration) ->
 
 fn hidden(status: StatusCode, body: &str) -> Option<Found> {
     if status == StatusCode::FORBIDDEN && body.contains("Private media") {
-        Some(Found::Private)
-    } else if body.contains(r#""message":"geoblock_required""#) && body.contains("certain audiences") {
-        // the notice Instagram shows logged-out visitors in place of a post it keeps from minors
-        Some(Found::AgeRestricted)
-    } else {
-        None
+        return Some(Found::Private);
     }
+    let notice: Value = serde_json::from_str(body).ok()?;
+    // an age limit, Instagram's own or one the account set; a ban by country names its rule
+    (notice["message"] == "geoblock_required" && notice["geo_block_rule_type"].is_null()).then_some(Found::AgeRestricted)
 }
 
 async fn get(http: &reqwest::Client, url: &str, timeout: Duration) -> Option<(StatusCode, String)> {
@@ -147,6 +145,10 @@ mod tests {
         assert_eq!(hidden(StatusCode::FORBIDDEN, "Private media"), Some(Found::Private));
         let gated = r#"{"message":"geoblock_required","gating_type":"unappealable","title":"This content isn't available to everyone","description":"It can't be seen by certain audiences."}"#;
         assert_eq!(hidden(StatusCode::BAD_REQUEST, gated), Some(Found::AgeRestricted));
+        let account_limit = r#"{"message":"geoblock_required","gating_type":"unappealable","title":"People under 13 can't see this content","geo_block_rule_type":null}"#;
+        assert_eq!(hidden(StatusCode::BAD_REQUEST, account_limit), Some(Found::AgeRestricted));
+        let by_country = r#"{"message":"geoblock_required","title":"This content isn't available in your country","geo_block_rule_type":1}"#;
+        assert_eq!(hidden(StatusCode::BAD_REQUEST, by_country), None);
         assert_eq!(hidden(StatusCode::OK, r#"{"title":"Private media"}"#), None);
         assert_eq!(hidden(StatusCode::NOT_FOUND, "No Media Match"), None);
     }
