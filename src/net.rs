@@ -1,20 +1,29 @@
 //! HTTP plumbing. Everything a third party can point us at goes through
 //! `public_client`, which refuses to talk to private or loopback addresses.
 
-use std::{
-    net::{IpAddr, Ipv4Addr},
-    sync::Arc,
-    time::Duration,
-};
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
-use reqwest::{
-    Client, Response, Url,
-    dns::{Addrs, Name, Resolve, Resolving},
-    redirect::Policy,
-};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::redirect::Policy;
+use reqwest::{Client, ClientBuilder, Proxy, Response, Url};
+use tracing::{debug, info, warn};
+use url::Host;
 
-const USER_AGENT: &str = concat!("spiw-bot/", env!("CARGO_PKG_VERSION"), " (+https://github.com/CrashSystemZ/spiw-bot)");
+const USER_AGENT: &str = concat!(
+    "spiw-bot/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/CrashSystemZ/spiw-bot)"
+);
+/// How often the proxy list is read again: whoever hosts it replaces it every few minutes.
+const PROXY_REFRESH: Duration = Duration::from_secs(300);
+const MAX_PROXY_LIST: usize = 1024 * 1024;
 
+/// Whether `ip` is a public internet address: not loopback, private, link-local, carrier NAT,
+/// multicast, reserved or documentation.
+#[must_use]
 pub fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => is_public_v4(ip),
@@ -22,7 +31,11 @@ pub fn is_public(ip: IpAddr) -> bool {
             || {
                 let head = ip.segments()[0];
                 // fc00::/7 unique local, fe80::/10 link local
-                !(ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || head & 0xfe00 == 0xfc00 || head & 0xffc0 == 0xfe80)
+                !(ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || head & 0xfe00 == 0xfc00
+                    || head & 0xffc0 == 0xfe80)
             },
             is_public_v4,
         ),
@@ -44,12 +57,16 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
 }
 
 /// Host that can only mean "this machine or its private network".
+#[must_use]
 pub fn is_internal(url: &Url) -> bool {
     match url.host() {
-        Some(url::Host::Ipv4(ip)) => !is_public(ip.into()),
-        Some(url::Host::Ipv6(ip)) => !is_public(ip.into()),
-        Some(url::Host::Domain(name)) => {
-            !name.contains('.') || [".localhost", ".local", ".internal"].iter().any(|tld| name.ends_with(tld))
+        Some(Host::Ipv4(ip)) => !is_public(ip.into()),
+        Some(Host::Ipv6(ip)) => !is_public(ip.into()),
+        Some(Host::Domain(name)) => {
+            !name.contains('.')
+                || [".localhost", ".local", ".internal"]
+                    .iter()
+                    .any(|tld| name.ends_with(tld))
         }
         None => true,
     }
@@ -61,33 +78,139 @@ struct PublicDns;
 impl Resolve for PublicDns {
     fn resolve(&self, name: Name) -> Resolving {
         Box::pin(async move {
-            let addrs: Vec<_> = tokio::net::lookup_host((name.as_str(), 0)).await?.filter(|a| is_public(a.ip())).collect();
-            if addrs.is_empty() {
+            let addresses: Vec<_> = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .filter(|a| is_public(a.ip()))
+                .collect();
+            if addresses.is_empty() {
                 return Err("host has no public address".into());
             }
-            Ok(Box::new(addrs.into_iter()) as Addrs)
+            Ok(Box::new(addresses.into_iter()) as Addrs)
         })
     }
 }
 
-fn builder() -> reqwest::ClientBuilder {
-    Client::builder().user_agent(USER_AGENT).connect_timeout(Duration::from_secs(10)).read_timeout(Duration::from_secs(30))
+fn builder() -> ClientBuilder {
+    Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
 }
 
 /// For URLs we did not choose ourselves: pages of supported platforms and media links.
 /// Names are filtered at resolution and redirects by the policy; a caller passing an
 /// IP-literal URL of its own must check it with `is_internal` first.
 pub fn public_client() -> reqwest::Result<Client> {
+    public_builder().build()
+}
+
+fn public_builder() -> ClientBuilder {
     let redirects = Policy::custom(|attempt| {
         if attempt.previous().len() >= 5 {
             attempt.error("too many redirects")
-        } else if !matches!(attempt.url().scheme(), "http" | "https") || is_internal(attempt.url()) {
+        } else if !matches!(attempt.url().scheme(), "http" | "https") || is_internal(attempt.url())
+        {
             attempt.error("redirect to a non-public address")
         } else {
             attempt.follow()
         }
     });
-    builder().redirect(redirects).dns_resolver(Arc::new(PublicDns)).build()
+    builder()
+        .redirect(redirects)
+        .dns_resolver(Arc::new(PublicDns))
+}
+
+/// Proxies taken in turn, so a platform that limits requests by address sees many addresses.
+/// They come from a list the operator points us at, one `scheme://user:pass@host:port` per line.
+// No `Debug`: the entries carry passwords.
+#[derive(Default)]
+pub struct Proxies {
+    list: RwLock<Vec<String>>,
+    next: AtomicUsize,
+}
+
+impl Proxies {
+    /// The next proxy in turn. `None` while there is no list, which sends the request directly.
+    fn pick(&self) -> Option<String> {
+        let list = self
+            .list
+            .read()
+            .expect("nothing panics while holding the proxy list");
+        (!list.is_empty())
+            .then(|| list[self.next.fetch_add(1, Ordering::Relaxed) % list.len()].clone())
+    }
+
+    /// `public_client`, with each connection made through the next proxy.
+    pub fn client(self: &Arc<Self>) -> reqwest::Result<Client> {
+        let proxies = Arc::clone(self);
+        // an idle connection kept for reuse would pin later requests to the proxy it was opened through
+        public_builder()
+            .proxy(Proxy::custom(move |_| proxies.pick()))
+            .pool_max_idle_per_host(0)
+            .build()
+    }
+
+    /// Reads the list from `source` now and then every few minutes. Never returns.
+    pub async fn keep_fresh(self: Arc<Self>, http: Client, source: Url) {
+        let mut tick = tokio::time::interval(PROXY_REFRESH);
+        loop {
+            tick.tick().await;
+            match fetch_proxies(&http, source.clone()).await {
+                Ok(list) if list.is_empty() => {
+                    warn!("the proxy list has no usable entry, keeping the previous one");
+                }
+                Ok(list) => {
+                    let mut current = self
+                        .list
+                        .write()
+                        .expect("nothing panics while holding the proxy list");
+                    if current.is_empty() {
+                        info!(count = list.len(), "proxies loaded");
+                    } else {
+                        debug!(count = list.len(), "proxies reloaded");
+                    }
+                    *current = list;
+                }
+                Err(error) => warn!(
+                    error,
+                    "could not read the proxy list, keeping the previous one"
+                ),
+            }
+        }
+    }
+}
+
+async fn fetch_proxies(http: &Client, source: Url) -> Result<Vec<String>, String> {
+    // the error is logged, and the address of the list is not for the log
+    let response = http
+        .get(source)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("http {}", response.status().as_u16()));
+    }
+    Ok(parse_proxies(&String::from_utf8_lossy(
+        &read_capped(response, MAX_PROXY_LIST).await?,
+    )))
+}
+
+/// The usable lines of a proxy list. The list arrives from elsewhere, possibly over plain http,
+/// so an entry that points at this machine or its private network is dropped.
+fn parse_proxies(text: &str) -> Vec<String> {
+    let usable = |line: &&str| {
+        line.split_once("://").is_some_and(|(scheme, rest)| {
+            matches!(scheme, "http" | "https" | "socks5" | "socks5h")
+                // read as an http URL: only there does the parser tell an IP address from a name
+                && Url::parse(&format!("http://{rest}")).is_ok_and(|url| !is_internal(&url))
+        })
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(usable)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// For the cobalt instances from our own config, which may live on loopback.
@@ -118,16 +241,79 @@ mod tests {
             assert!(is_public(ip.parse().unwrap()), "{ip}");
         }
         for ip in [
-            "127.0.0.1", "10.1.2.3", "172.21.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1",
-            "255.255.255.255", "::1", "::", "fc00::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1",
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.21.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip}");
         }
     }
 
     #[test]
+    fn reads_a_proxy_list_and_takes_its_entries_in_turn() {
+        let list = parse_proxies(
+            "socks5://u:p@1.2.3.4:1080\r\n\n  http://5.6.7.8:3128  \nsocks5://u:p@127.0.0.1:1080\nsocks5://10.0.0.1:1\nftp://1.2.3.4\nnot a proxy\n1.2.3.4:1080\n",
+        );
+        assert_eq!(list, ["socks5://u:p@1.2.3.4:1080", "http://5.6.7.8:3128"]);
+
+        let proxies = Proxies::default();
+        assert_eq!(proxies.pick(), None, "no list: requests go out directly");
+        *proxies.list.write().unwrap() = list;
+        let picked: Vec<_> = (0..3).filter_map(|_| proxies.pick()).collect();
+        assert_eq!(
+            picked,
+            [
+                "socks5://u:p@1.2.3.4:1080",
+                "http://5.6.7.8:3128",
+                "socks5://u:p@1.2.3.4:1080"
+            ]
+        );
+    }
+
+    /// `PROXY_LIST_URL=... cargo test -- --ignored reads_instagram_through_a_proxy`
+    #[tokio::test]
+    #[ignore = "needs PROXY_LIST_URL and the network"]
+    async fn reads_instagram_through_a_proxy() {
+        let source = Url::parse(&std::env::var("PROXY_LIST_URL").unwrap()).unwrap();
+        let proxies = Arc::new(Proxies::default());
+        *proxies.list.write().unwrap() = fetch_proxies(&public_client().unwrap(), source)
+            .await
+            .unwrap();
+        assert!(proxies.pick().is_some(), "the list is empty");
+        let found = crate::meta::instagram_media(
+            &proxies.client().unwrap(),
+            "https://www.instagram.com/p/BsOGulcndj-",
+            Duration::from_secs(30),
+        )
+        .await;
+        assert!(
+            matches!(found, Some(crate::meta::Found::Media(_))),
+            "{found:?}"
+        );
+    }
+
+    #[test]
     fn classifies_hosts() {
-        for url in ["http://127.0.0.1:9000/tunnel", "http://cobalt:9000/", "http://localhost/", "http://[::1]/", "http://a.internal/", "http://10.0.0.1/"] {
+        for url in [
+            "http://127.0.0.1:9000/tunnel",
+            "http://cobalt:9000/",
+            "http://localhost/",
+            "http://[::1]/",
+            "http://a.internal/",
+            "http://10.0.0.1/",
+        ] {
             assert!(is_internal(&Url::parse(url).unwrap()), "{url}");
         }
         for url in ["https://example.com/", "https://1.1.1.1/"] {

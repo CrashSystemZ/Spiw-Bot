@@ -5,9 +5,11 @@ use grammers_client::InvocationError;
 /// Why a post could not be delivered. The variant decides what the user sees;
 /// the payload is for logs only.
 #[derive(Debug)]
+#[must_use]
 pub enum Error {
     Unsupported,
     TooLarge,
+    /// Cobalt would hand back separate streams to merge, which the bot does not do.
     LocalProcessing,
     Private,
     AgeRestricted,
@@ -20,6 +22,23 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    /// The same error for another caller. A Telegram error cannot be copied and keeps only its text.
+    pub fn share(&self) -> Self {
+        match self {
+            Self::Unsupported => Self::Unsupported,
+            Self::TooLarge => Self::TooLarge,
+            Self::LocalProcessing => Self::LocalProcessing,
+            Self::Private => Self::Private,
+            Self::AgeRestricted => Self::AgeRestricted,
+            Self::Expired => Self::Expired,
+            Self::Unavailable(why) => Self::Unavailable(why.clone()),
+            Self::Telegram(e) => Self::Internal(format!("telegram: {e}")),
+            Self::Internal(why) => Self::Internal(why.clone()),
+        }
+    }
+}
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

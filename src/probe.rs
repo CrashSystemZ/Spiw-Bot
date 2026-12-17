@@ -1,8 +1,10 @@
 //! Media sniffing from container headers. Never decodes media, never panics on any input.
 
-use crate::model::MediaKind;
-use imagesize::ImageType;
 use std::path::Path;
+
+use imagesize::ImageType;
+
+use crate::model::MediaKind;
 
 /// What the bytes say about themselves. Zero means unknown.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -15,6 +17,15 @@ pub struct Probe {
     pub duration: f64,
 }
 
+/// What a file is by its magic bytes.
+#[derive(Clone, Copy)]
+pub struct Container {
+    /// Without the dot.
+    pub extension: &'static str,
+    pub mime: &'static str,
+}
+
+/// Kind, size and duration of `data`. `Probe::default()` when it is no media this knows.
 #[must_use]
 pub fn probe(data: &[u8]) -> Probe {
     probe_mp4(data)
@@ -27,13 +38,13 @@ pub fn probe(data: &[u8]) -> Probe {
 #[must_use]
 pub fn kind_from_name(file_name: &str, mime: Option<&str>) -> MediaKind {
     let mime = mime.unwrap_or_default().to_ascii_lowercase();
-    let ext = Path::new(file_name)
+    let extension = Path::new(file_name)
         .extension()
-        .and_then(|ext| ext.to_str())
+        .and_then(|extension| extension.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
     if mime.starts_with("image/") {
-        if mime == "image/gif" || ext == "gif" {
+        if mime == "image/gif" || extension == "gif" {
             return MediaKind::Animation;
         }
         return MediaKind::Photo;
@@ -47,7 +58,7 @@ pub fn kind_from_name(file_name: &str, mime: Option<&str>) -> MediaKind {
         }
         return MediaKind::Video;
     }
-    match ext.as_str() {
+    match extension.as_str() {
         "jpg" | "jpeg" | "png" | "webp" => MediaKind::Photo,
         "gif" => MediaKind::Animation,
         "mp4" | "mov" | "m4v" | "webm" => MediaKind::Video,
@@ -59,16 +70,31 @@ pub fn kind_from_name(file_name: &str, mime: Option<&str>) -> MediaKind {
 /// File extension and MIME type by magic bytes. Headers and file names from the network are
 /// often missing or wrong, and Telegram decides how to treat an upload from exactly these two.
 #[must_use]
-pub fn container(data: &[u8]) -> Option<(&'static str, &'static str)> {
-    Some(match data {
+pub fn container(data: &[u8]) -> Option<Container> {
+    let (extension, mime) = match data {
         [0xFF, 0xD8, 0xFF, ..] => ("jpg", "image/jpeg"),
         [0x89, b'P', b'N', b'G', ..] => ("png", "image/png"),
         [b'G', b'I', b'F', b'8', ..] => ("gif", "image/gif"),
-        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => ("webp", "image/webp"),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => ("webp", "image/webp"),
         [_, _, _, _, b'f', b't', b'y', b'p', ..] => ("mp4", "video/mp4"),
         [b'I', b'D', b'3', ..] | [0xFF, 0xE0..=0xFF, ..] => ("mp3", "audio/mpeg"),
         _ => return None,
-    })
+    };
+    Some(Container { extension, mime })
 }
 
 fn be_u32(data: &[u8], at: usize) -> Option<u32> {
@@ -104,7 +130,8 @@ fn find<'a>(data: &'a [u8], kind: &[u8]) -> Option<&'a [u8]> {
 fn probe_mp4(data: &[u8]) -> Option<Probe> {
     let moov = find(data, b"moov")?;
     let mut picked = None;
-    for (_, trak) in boxes(moov).filter(|b| b.0 == b"trak") {
+    let traks = boxes(moov).filter(|b| b.0 == b"trak");
+    for (_, trak) in traks {
         let handler = find(trak, b"mdia")
             .and_then(|mdia| find(mdia, b"hdlr"))
             .and_then(|hdlr| hdlr.get(8..12));
@@ -135,7 +162,10 @@ fn probe_mp4(data: &[u8]) -> Option<Probe> {
     })
 }
 
-#[expect(clippy::cast_precision_loss, reason = "a tick count past 2^53 is not a real duration")]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a tick count past 2^53 is not a real duration"
+)]
 fn seconds(ticks: u64, timescale: u32) -> Option<f64> {
     (timescale != 0).then(|| ticks as f64 / f64::from(timescale))
 }
@@ -171,8 +201,10 @@ fn fragment_duration(data: &[u8], moov: &[u8], trak: &[u8]) -> Option<f64> {
         .and_then(|trex| be_u32(trex.1, 12))
         .unwrap_or(0);
     let mut ticks = 0_u64;
-    for (_, moof) in boxes(data).filter(|b| b.0 == b"moof") {
-        for (_, traf) in boxes(moof).filter(|b| b.0 == b"traf") {
+    let moofs = boxes(data).filter(|b| b.0 == b"moof");
+    for (_, moof) in moofs {
+        let trafs = boxes(moof).filter(|b| b.0 == b"traf");
+        for (_, traf) in trafs {
             let Some((_, tfhd)) = boxes(traf).find(|b| ours(b, b"tfhd")) else {
                 continue;
             };
@@ -183,7 +215,8 @@ fn fragment_duration(data: &[u8], moov: &[u8], trak: &[u8]) -> Option<f64> {
                 0 => trex_default,
                 _ => be_u32(tfhd, 8 + optional(flags, 0x1) * 2 + optional(flags, 0x2))?,
             };
-            for (_, trun) in boxes(traf).filter(|b| b.0 == b"trun") {
+            let truns = boxes(traf).filter(|b| b.0 == b"trun");
+            for (_, trun) in truns {
                 ticks = ticks.checked_add(trun_ticks(trun, default)?)?;
             }
         }
@@ -207,9 +240,14 @@ fn trun_ticks(trun: &[u8], default: u32) -> Option<u64> {
     let entry = optional(flags, 0xF00);
     if flags & 0x100 != 0 {
         let mut samples = entries.chunks_exact(entry).take(count);
-        return samples.try_fold(0_u64, |sum, sample| sum.checked_add(be_u32(sample, 0)?.into()));
+        return samples.try_fold(0_u64, |sum, sample| {
+            sum.checked_add(be_u32(sample, 0)?.into())
+        });
     }
-    let count = entries.len().checked_div(entry).map_or(count, |held| count.min(held));
+    let count = entries
+        .len()
+        .checked_div(entry)
+        .map_or(count, |held| count.min(held));
     u64::try_from(count).ok()?.checked_mul(default.into())
 }
 
@@ -319,7 +357,11 @@ mod tests {
     fn fixtures_match_ffprobe() {
         for &(name, data, kind, width, height, seconds) in FIXTURES {
             let p = probe(data);
-            assert_eq!((p.kind, p.width, p.height), (Some(kind), width, height), "{name}");
+            assert_eq!(
+                (p.kind, p.width, p.height),
+                (Some(kind), width, height),
+                "{name}"
+            );
             assert!((p.duration - seconds).abs() < 0.1, "{name}: {}", p.duration);
         }
     }
@@ -367,7 +409,10 @@ mod tests {
     }
 
     fn words(values: &[u32]) -> Vec<u8> {
-        values.iter().flat_map(|value| value.to_be_bytes()).collect()
+        values
+            .iter()
+            .flat_map(|value| value.to_be_bytes())
+            .collect()
     }
 
     /// What ffmpeg did not write into the fragmented fixtures: a run timed by the `trex` default,
@@ -392,7 +437,10 @@ mod tests {
         let header = words(&[0, 0, 0, 1000, 0]);
         let hdlr = boxed(b"hdlr", b"\0\0\0\0\0\0\0\0soun");
         let mdia = boxed(b"mdia", &[boxed(b"mdhd", &header), hdlr].concat());
-        let trak = boxed(b"trak", &[boxed(b"tkhd", &words(&[0, 0, 0, 7])), mdia].concat());
+        let trak = boxed(
+            b"trak",
+            &[boxed(b"tkhd", &words(&[0, 0, 0, 7])), mdia].concat(),
+        );
         let mvex = boxed(b"mvex", &boxed(b"trex", &words(&[0, 7, 1, 100, 0, 0])));
         let moov = boxed(b"moov", &[boxed(b"mvhd", &header), trak, mvex].concat());
         let file = [moov, boxed(b"moof", &fragments.concat())].concat();
@@ -457,7 +505,11 @@ mod tests {
             ("", None, MediaKind::Document),
         ];
         for (file_name, mime, kind) in table {
-            assert_eq!(kind_from_name(file_name, mime), kind, "{file_name} {mime:?}");
+            assert_eq!(
+                kind_from_name(file_name, mime),
+                kind,
+                "{file_name} {mime:?}"
+            );
         }
     }
 }

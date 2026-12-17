@@ -1,6 +1,9 @@
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use std::str::FromStr;
 
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+
+/// A platform the bot takes links from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
     Tiktok,
@@ -9,6 +12,7 @@ pub enum Platform {
 }
 
 impl Platform {
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Tiktok => "tiktok",
@@ -17,21 +21,28 @@ impl Platform {
         }
     }
 
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "tiktok" => Some(Self::Tiktok),
-            "instagram" => Some(Self::Instagram),
-            "x" => Some(Self::X),
-            _ => None,
-        }
-    }
-
     /// Caption is part of the post on X; on video platforms it is noise.
+    #[must_use]
     pub const fn shows_caption(self) -> bool {
         matches!(self, Self::X)
     }
 }
 
+impl FromStr for Platform {
+    type Err = String;
+
+    /// Reads back what `as_str` wrote.
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "tiktok" => Ok(Self::Tiktok),
+            "instagram" => Ok(Self::Instagram),
+            "x" => Ok(Self::X),
+            _ => Err(format!("unknown platform: {name}")),
+        }
+    }
+}
+
+/// How Telegram shows a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MediaKind {
@@ -66,7 +77,10 @@ pub struct Post {
 }
 
 /// Stable id of a post. Platform is mixed in so numeric ids of different platforms never collide.
+#[must_use]
 pub fn post_key(platform: Platform, id: &str) -> String {
+    use sha2::Digest;
+
     let digest = Sha256::new()
         .chain_update(platform.as_str())
         .chain_update(":")
@@ -75,12 +89,16 @@ pub fn post_key(platform: Platform, id: &str) -> String {
     hex(&digest[..16])
 }
 
+/// Lower-case hex digits of `bytes`.
+#[must_use]
 pub fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
-    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
-        let _ = write!(out, "{b:02x}");
-        out
-    })
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
 }
 
 #[cfg(test)]
@@ -93,5 +111,13 @@ mod tests {
         assert_eq!(a.len(), 32);
         assert_eq!(a, post_key(Platform::Tiktok, "123"));
         assert_ne!(a, post_key(Platform::X, "123"));
+    }
+
+    #[test]
+    fn platform_names_round_trip() {
+        for platform in [Platform::Tiktok, Platform::Instagram, Platform::X] {
+            assert_eq!(platform.as_str().parse::<Platform>(), Ok(platform));
+        }
+        assert!("threads".parse::<Platform>().is_err());
     }
 }

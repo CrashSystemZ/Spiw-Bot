@@ -149,6 +149,7 @@ In @BotFather turn on inline mode (`/setinline`) and set inline feedback to
 | `COBALT_BASE_URL` | required | Our cobalt instance |
 | `COBALT_AUTHORIZATION` | none | `Authorization` header for it, e.g. `Api-Key <uuid>` |
 | `COBALT_EXTRA_ENDPOINTS` | none | Fallback instances, `url` or `url\|Api-Key <uuid>`, comma separated |
+| `PROXY_LIST_URL` | none | List of proxies for Instagram, one `scheme://user:pass@host:port` per line (`socks5`, `socks5h`, `http`, `https`). Read again every 5 minutes. A post Instagram does not show our own address is asked for again through the next proxy |
 | `DB_PATH` | `data/spiw.sqlite` | SQLite file |
 | `INLINE_RESOLVE_TIMEOUT_MS` | `5000` | Time allowed to canonicalise a link or fetch a caption |
 | `COBALT_REQUEST_TIMEOUT_MS` | `8000` | Time allowed for one cobalt API call |
@@ -179,7 +180,7 @@ were given access to.
 src/
 ├── main.rs     startup, Telegram session, update loop
 ├── bot.rs      handlers and the delivery pipeline
-├── tg.rs       upload and inline-message editing over raw MTProto
+├── telegram.rs upload and inline-message editing over raw MTProto
 ├── cobalt.rs   cobalt API client, instance failover, memory budget
 ├── meta/       link whitelist and canonical URLs per platform, X post text,
 │               Instagram photos and private/18+ posts cobalt cannot read

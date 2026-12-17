@@ -7,30 +7,67 @@ use reqwest::Url;
 use reqwest::header::{ACCEPT, USER_AGENT};
 use serde_json::Value;
 
-use super::{Details, MetaError, Normalized, err, get_page, on_platform, read_capped};
+use super::{Details, MetaError, Normalized, web};
 use crate::model::Platform;
 
 const SYNDICATION_HOST: &str = "cdn.syndication.twimg.com";
 
-pub(super) async fn details(http: &reqwest::Client, post: &Normalized, timeout: Duration) -> Result<Details, MetaError> {
+/// The canonical form of a status link.
+pub(super) fn normalize(url: &Url) -> Option<Normalized> {
+    let segments = web::segments(url);
+    let status = segments.iter().position(|segment| *segment == "status")?;
+    let handle = segments.get(status.checked_sub(1)?)?;
+    let id = segments.get(status + 1)?;
+    let canonical = format!("https://x.com/{handle}/status/{id}");
+    Some(Normalized {
+        platform: Platform::X,
+        url: canonical,
+        media_id: Some((*id).to_owned()),
+    })
+}
+
+/// The post's text: from the syndication API, or from its page when the API has nothing.
+pub(super) async fn details(
+    http: &reqwest::Client,
+    post: &Normalized,
+    timeout: Duration,
+) -> Result<Details, MetaError> {
     let start = Instant::now();
     if let Some(id) = post.media_id.as_deref()
         && let Some(tweet) = syndication_tweet(http, id, timeout).await
     {
-        let caption = tweet.get("text").and_then(Value::as_str).and_then(collapse_caption);
-        return Ok(Details { title: caption.as_deref().map(title_of), caption });
+        let caption = tweet
+            .get("text")
+            .and_then(Value::as_str)
+            .and_then(collapse_caption);
+        return Ok(Details {
+            title: caption.as_deref().map(title_of),
+            caption,
+        });
     }
 
-    let url = Url::parse(&post.url).map_err(|error| err(error.to_string()))?;
-    on_platform(&url, Platform::X)?;
-    let page = get_page(http, url, Platform::X, timeout.saturating_sub(start.elapsed())).await?;
-    Ok(html_details(&String::from_utf8_lossy(&read_capped(page).await?)))
+    let url = Url::parse(&post.url).map_err(|error| MetaError(error.to_string()))?;
+    web::on_platform(&url, Platform::X)?;
+    let page = web::get_page(
+        http,
+        url,
+        Platform::X,
+        timeout.saturating_sub(start.elapsed()),
+    )
+    .await?;
+    Ok(html_details(&String::from_utf8_lossy(
+        &web::read_capped(page).await?,
+    )))
 }
 
 /// The tweet as the syndication API describes it. `None` on any failure: the page is tried next.
 async fn syndication_tweet(http: &reqwest::Client, id: &str, timeout: Duration) -> Option<Value> {
     let token = syndication_token(id);
-    let url = Url::parse_with_params(&format!("https://{SYNDICATION_HOST}/tweet-result"), [("id", id), ("lang", "en"), ("token", &token)]).ok()?;
+    let url = Url::parse_with_params(
+        &format!("https://{SYNDICATION_HOST}/tweet-result"),
+        [("id", id), ("lang", "en"), ("token", &token)],
+    )
+    .ok()?;
     let response = http
         .get(url)
         .header(USER_AGENT, "Mozilla/5.0")
@@ -40,24 +77,42 @@ async fn syndication_tweet(http: &reqwest::Client, id: &str, timeout: Duration) 
         .await
         .ok()?;
     let landed = response.url();
-    if !response.status().is_success() || landed.scheme() != "https" || landed.host_str() != Some(SYNDICATION_HOST) {
+    if !response.status().is_success()
+        || landed.scheme() != "https"
+        || landed.host_str() != Some(SYNDICATION_HOST)
+    {
         return None;
     }
-    let tweet: Value = serde_json::from_slice(&read_capped(response).await.ok()?).ok()?;
-    tweet.as_object().is_some_and(|fields| !fields.is_empty()).then_some(tweet)
+    let tweet: Value = serde_json::from_slice(&web::read_capped(response).await.ok()?).ok()?;
+    tweet
+        .as_object()
+        .is_some_and(|fields| !fields.is_empty())
+        .then_some(tweet)
 }
 
 /// The letters of JS `(id / 1e15 * Math.PI).toString(36)`, or `"1"` when there are none.
 fn syndication_token(id: &str) -> String {
     let value = id.parse::<f64>().unwrap_or(f64::NAN) / 1e15 * std::f64::consts::PI;
-    let letters = if value.is_finite() && value > 0.0 { base36_letters(value) } else { String::new() };
-    if letters.is_empty() { "1".to_owned() } else { letters }
+    let letters = if value.is_finite() && value > 0.0 {
+        base36_letters(value)
+    } else {
+        String::new()
+    };
+    if letters.is_empty() {
+        "1".to_owned()
+    } else {
+        letters
+    }
 }
 
 /// The letter digits of V8's `Number.prototype.toString(36)` for a positive finite `value`.
 /// A step-by-step port of V8's `DoubleToRadixCString`, so the token is the one Node sends.
 // shortcut: integer digits differ from V8 from 2^53 up (ids of 31+ digits); tweet ids are 64-bit, so never.
-#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "every cast value is a digit in 0..36")]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "every cast value is a digit in 0..36"
+)]
 fn base36_letters(value: f64) -> String {
     let mut integer = value.floor();
     let mut fraction = value - integer;
@@ -105,7 +160,11 @@ fn base36_letters(value: f64) -> String {
     }
     digits.reverse();
     digits.extend(fraction_digits);
-    digits.into_iter().filter(|digit| (10..36).contains(digit)).map(|digit| char::from(b'a' + digit - 10)).collect()
+    digits
+        .into_iter()
+        .filter(|digit| (10..36).contains(digit))
+        .map(|digit| char::from(b'a' + digit - 10))
+        .collect()
 }
 
 /// Title and caption from the post page's `<meta>` tags, the title falling back to `<title>`.
@@ -114,10 +173,14 @@ fn html_details(html: &str) -> Details {
     let lower = html.to_ascii_lowercase();
     let metas = meta_values(html, &lower);
     let meta = |keys: &[&str]| {
-        let (_, content) = keys.iter().find_map(|key| metas.iter().find(|(name, _)| name == key))?;
+        let (_, content) = keys
+            .iter()
+            .find_map(|key| metas.iter().find(|(name, _)| name == key))?;
         Some(collapse_spaces(&decode_entities(content)))
     };
-    let caption = meta(&["og:description", "twitter:description"]).as_deref().and_then(collapse_caption);
+    let caption = meta(&["og:description", "twitter:description"])
+        .as_deref()
+        .and_then(collapse_caption);
     let title = caption
         .clone()
         .or_else(|| meta(&["og:title", "twitter:title"]))
@@ -134,7 +197,12 @@ fn meta_values(html: &str, lower: &str) -> Vec<(String, String)> {
     while let Some((inside, end)) = open_tag(html, lower, "<meta", from) {
         from = end;
         let attributes = attributes(inside);
-        let first = |names: &[&str]| names.iter().find_map(|name| attributes.get(*name)).map_or("", |value| value.trim());
+        let first = |names: &[&str]| {
+            names
+                .iter()
+                .find_map(|name| attributes.get(*name))
+                .map_or("", |value| value.trim())
+        };
         let key = first(&["property", "name", "itemprop"]).to_lowercase();
         let content = first(&["content", "value"]);
         if !key.is_empty() && !content.is_empty() {
@@ -154,7 +222,12 @@ fn title_tag(html: &str, lower: &str) -> Option<String> {
 
 /// The next `<name ...>` at or after `from` (`name` is lower-case and includes the `<`):
 /// what is between the name and the first `>`, and the offset just past that `>`.
-fn open_tag<'a>(html: &'a str, lower: &str, name: &str, mut from: usize) -> Option<(&'a str, usize)> {
+fn open_tag<'a>(
+    html: &'a str,
+    lower: &str,
+    name: &str,
+    mut from: usize,
+) -> Option<(&'a str, usize)> {
     loop {
         from += lower.get(from..)?.find(name)? + name.len();
         let tail = html.get(from..)?;
@@ -173,17 +246,25 @@ fn attributes(mut rest: &str) -> HashMap<String, String> {
     let mut attributes = HashMap::new();
     loop {
         rest = rest.trim_start_matches(name_end);
-        let Some((name, after)) = rest.split_at_checked(rest.find(name_end).unwrap_or(rest.len())) else { break };
+        let Some((name, after)) = rest.split_at_checked(rest.find(name_end).unwrap_or(rest.len()))
+        else {
+            break;
+        };
         if name.is_empty() {
             break;
         }
         rest = after;
         let mut value = "";
         if let Some(raw) = after.trim_start().strip_prefix('=').map(str::trim_start) {
-            let quoted = ['"', '\''].into_iter().find_map(|quote| raw.strip_prefix(quote)?.split_once(quote));
+            let quoted = ['"', '\'']
+                .into_iter()
+                .find_map(|quote| raw.strip_prefix(quote)?.split_once(quote));
             let bare = || {
-                let end = raw.find(|c: char| c.is_whitespace() || "\"'=<>`".contains(c)).unwrap_or(raw.len());
-                raw.split_at_checked(end).filter(|(value, _)| !value.is_empty())
+                let end = raw
+                    .find(|c: char| c.is_whitespace() || "\"'=<>`".contains(c))
+                    .unwrap_or(raw.len());
+                raw.split_at_checked(end)
+                    .filter(|(value, _)| !value.is_empty())
             };
             if let Some((found, tail)) = quoted.or_else(bare) {
                 value = found;
@@ -242,7 +323,11 @@ fn decode_entities(text: &str) -> String {
     while let Some((before, after)) = rest.split_once('&') {
         out.push_str(before);
         // `#x10ffff` is the longest reference worth decoding; looking no further keeps the scan linear.
-        let decoded = after.bytes().take(9).position(|byte| byte == b';').and_then(|end| Some((entity(after.get(..end)?)?, after.get(end + 1..)?)));
+        let decoded = after
+            .bytes()
+            .take(9)
+            .position(|byte| byte == b';')
+            .and_then(|end| Some((entity(after.get(..end)?)?, after.get(end + 1..)?)));
         if let Some((character, tail)) = decoded {
             out.push(character);
             rest = tail;
@@ -302,14 +387,21 @@ mod tests {
         "text":"This Post was deleted by the Post author. Learn more"}}}"#;
 
     fn tweet_details(json: &str) -> (Option<String>, Option<String>) {
-        let caption = serde_json::from_str::<Value>(json).unwrap().get("text").and_then(Value::as_str).and_then(collapse_caption);
+        let caption = serde_json::from_str::<Value>(json)
+            .unwrap()
+            .get("text")
+            .and_then(Value::as_str)
+            .and_then(collapse_caption);
         (caption.as_deref().map(title_of), caption)
     }
 
     #[test]
     fn text_from_syndication_payload() {
         let text = "Fish & chips <3 second line 'quoted' &lt; https://t.co/abc";
-        assert_eq!(tweet_details(TWEET), (Some(text.to_owned()), Some(text.to_owned())));
+        assert_eq!(
+            tweet_details(TWEET),
+            (Some(text.to_owned()), Some(text.to_owned()))
+        );
         assert_eq!(tweet_details(TOMBSTONE), (None, None));
         assert_eq!(tweet_details(r#"{"text": " \n "}"#), (None, None));
         assert_eq!(tweet_details(r#"{"text": 5}"#), (None, None));
@@ -357,7 +449,12 @@ mod tests {
     #[test]
     fn text_helpers() {
         assert_eq!(strip_tags("a <b>bold</b> <> 1 < 2"), "a  bold  <> 1 < 2");
-        assert_eq!(decode_entities("&AMP; &lt;&gt; &quot;&#39;&#x1F600;&#X41; &amp;lt; &nope; &#xD800; & &"), "& <> \"'😀A &lt; &nope; &#xD800; & &");
+        assert_eq!(
+            decode_entities(
+                "&AMP; &lt;&gt; &quot;&#39;&#x1F600;&#X41; &amp;lt; &nope; &#xD800; & &"
+            ),
+            "& <> \"'😀A &lt; &nope; &#xD800; & &"
+        );
         assert_eq!(collapse_spaces(" a \n\t b\u{a0}c "), "a b c");
     }
 
@@ -372,21 +469,50 @@ mod tests {
             <title>Fallback</title></head></html>"#;
         assert_eq!(
             html_details(html),
-            Details { title: Some("\"just setting up my twttr\" & more".to_owned()), caption: Some("\"just setting up my twttr\" & more".to_owned()) }
+            Details {
+                title: Some("\"just setting up my twttr\" & more".to_owned()),
+                caption: Some("\"just setting up my twttr\" & more".to_owned())
+            }
         );
     }
 
     #[test]
     fn details_title_fallbacks() {
-        let only_title = html_details("<meta name='twitter:title' content='Jack on X'><title>ignored</title>");
-        assert_eq!(only_title, Details { title: Some("Jack on X".to_owned()), caption: None });
+        let only_title =
+            html_details("<meta name='twitter:title' content='Jack on X'><title>ignored</title>");
+        assert_eq!(
+            only_title,
+            Details {
+                title: Some("Jack on X".to_owned()),
+                caption: None
+            }
+        );
 
-        let from_tag = html_details("<html><TITLE lang=en>\n Jack <b>on</b> X &amp; co </Title><meta property=og:image content=x>");
-        assert_eq!(from_tag, Details { title: Some("Jack on X & co".to_owned()), caption: None });
+        let from_tag = html_details(
+            "<html><TITLE lang=en>\n Jack <b>on</b> X &amp; co </Title><meta property=og:image content=x>",
+        );
+        assert_eq!(
+            from_tag,
+            Details {
+                title: Some("Jack on X & co".to_owned()),
+                caption: None
+            }
+        );
 
-        let twitter_description = html_details("<meta name=\"twitter:description\" content=\"hello\"><meta property=\"og:title\" content=\"Jack\">");
-        assert_eq!(twitter_description, Details { title: Some("hello".to_owned()), caption: Some("hello".to_owned()) });
+        let twitter_description = html_details(
+            "<meta name=\"twitter:description\" content=\"hello\"><meta property=\"og:title\" content=\"Jack\">",
+        );
+        assert_eq!(
+            twitter_description,
+            Details {
+                title: Some("hello".to_owned()),
+                caption: Some("hello".to_owned())
+            }
+        );
 
-        assert_eq!(html_details("<html><body>nothing <meta <title"), Details::default());
+        assert_eq!(
+            html_details("<html><body>nothing <meta <title"),
+            Details::default()
+        );
     }
 }
